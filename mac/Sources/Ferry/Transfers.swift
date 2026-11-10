@@ -46,12 +46,19 @@ enum Inbox {
                 let url = try uniqueDownloadURL(for: header["name"] as? String)
                 FileManager.default.createFile(atPath: url.path, contents: nil)
                 let handle = try FileHandle(forWritingTo: url)
+                let meter = await model.beginTransfer(url.lastPathComponent, incoming: true, peer: peer, total: size)
+                await model.startTransfer(meter)
                 do {
-                    try await wire.readPayload(size: size) { try handle.write(contentsOf: $0) }
+                    try await wire.readPayload(size: size) {
+                        try handle.write(contentsOf: $0)
+                        meter.add($0.count)
+                    }
                     try handle.close()
+                    await model.endTransfer(meter)
                 } catch {
                     try? handle.close()
                     try? FileManager.default.removeItem(at: url)
+                    await model.endTransfer(meter)
                     throw error
                 }
                 await model.receivedFile(url, from: peer, toClipboard: header["clip"] as? Bool == true)
@@ -156,12 +163,26 @@ enum Inbox {
 
 /// Sends one request to a paired phone.
 enum Outbox {
+    private static let chunkSize = 256 * 1024
+
     /// Writes a file to the wire in chunks, so large files never sit in memory.
-    static func stream(_ url: URL, to wire: Wire) async throws {
+    static func stream(_ url: URL, to wire: Wire, meter: TransferMeter?) async throws {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+        while let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty {
             try await wire.send(chunk)
+            meter?.add(chunk.count)
+        }
+    }
+
+    /// Writes data in chunks, so [meter] can follow it.
+    static func write(_ data: Data, to wire: Wire, meter: TransferMeter?) async throws {
+        var offset = data.startIndex
+        while offset < data.endIndex {
+            let end = min(offset + chunkSize, data.endIndex)
+            try await wire.send(data[offset..<end])
+            meter?.add(end - offset)
+            offset = end
         }
     }
 

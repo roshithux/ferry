@@ -97,6 +97,8 @@ class ShareActivity : ComponentActivity() {
     @Composable
     private fun ShareCard(macName: String, outcome: Outcome, onClose: () -> Unit) {
         val busy by Ferry.busy.collectAsStateWithLifecycle()
+        val sending by Ferry.transfers.collectAsStateWithLifecycle()
+        val transfer = sending.firstOrNull { !it.incoming }
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -116,7 +118,7 @@ class ShareActivity : ComponentActivity() {
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             val detail = when (outcome) {
-                                Outcome.Sending -> busy
+                                Outcome.Sending -> busy.takeIf { transfer == null }
                                 Outcome.Sent -> "Saved in the Mac's Downloads folder."
                                 is Outcome.Failed -> outcome.message
                             }
@@ -125,6 +127,7 @@ class ShareActivity : ComponentActivity() {
                             }
                         }
                     }
+                    if (outcome == Outcome.Sending && transfer != null) TransferRow(transfer)
                     if (outcome is Outcome.Failed) {
                         TextButton(onClick = onClose, modifier = Modifier.align(Alignment.End)) { Text("Close") }
                     }

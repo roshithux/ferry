@@ -35,20 +35,27 @@ class Wire(private val socket: Socket) : Closeable {
         output.flush()
     }
 
-    /** Copies exactly [size] payload bytes into [sink]. */
-    fun readPayload(size: Long, sink: OutputStream) {
-        val chunk = ByteArray(BUFFER)
+    /** Copies exactly [size] payload bytes into [sink], telling [meter] as they arrive. */
+    fun readPayload(size: Long, sink: OutputStream, meter: TransferMeter? = null) {
+        val chunk = ByteArray(CHUNK)
         var remaining = size
         while (remaining > 0) {
             val read = input.read(chunk, 0, minOf(chunk.size.toLong(), remaining).toInt())
             if (read == -1) throw IOException("The connection closed before the transfer finished.")
             sink.write(chunk, 0, read)
             remaining -= read
+            meter?.add(read)
         }
     }
 
-    fun writePayload(source: InputStream) {
-        source.copyTo(output, BUFFER)
+    fun writePayload(source: InputStream, meter: TransferMeter? = null) {
+        val chunk = ByteArray(CHUNK)
+        while (true) {
+            val read = source.read(chunk)
+            if (read == -1) break
+            output.write(chunk, 0, read)
+            meter?.add(read)
+        }
         output.flush()
     }
 
@@ -64,6 +71,8 @@ class Wire(private val socket: Socket) : Closeable {
     companion object {
         const val SERVICE_TYPE = "_ferry._tcp"
         private const val BUFFER = 256 * 1024
+        /** Small enough that progress moves smoothly, even on slow Wi-Fi. */
+        private const val CHUNK = 64 * 1024
 
         fun connect(host: String, port: Int, readTimeoutMs: Int = 30_000): Wire {
             val socket = Socket()

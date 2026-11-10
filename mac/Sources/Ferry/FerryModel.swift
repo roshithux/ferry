@@ -22,6 +22,44 @@ struct Activity: Identifiable {
     let date = Date()
 }
 
+/// A file on its way to or from the phone, shown with a progress bar.
+struct Transfer: Identifiable {
+    let id = UUID()
+    let name: String
+    let incoming: Bool
+    let peerName: String
+    let total: Int64
+    var done: Int64 = 0
+    /// Nil while it waits behind another transfer.
+    var startedAt: Date?
+}
+
+/// Counts bytes as they move and passes the total to the model a few times a second.
+final class TransferMeter: @unchecked Sendable {
+    let id: UUID
+    private let total: Int64
+    private let lock = NSLock()
+    private var done: Int64 = 0
+    private var lastReport = Date.distantPast
+
+    init(id: UUID, total: Int64) {
+        self.id = id
+        self.total = total
+    }
+
+    func add(_ count: Int) {
+        let report: Int64? = lock.withLock {
+            done += Int64(count)
+            let now = Date()
+            guard done >= total || now.timeIntervalSince(lastReport) >= 0.1 else { return nil }
+            lastReport = now
+            return done
+        }
+        guard let report else { return }
+        Task { @MainActor [id] in FerryModel.shared.updateTransfer(id, done: report) }
+    }
+}
+
 /// What "Send clipboard" would send, in the order it checks.
 enum ClipboardContent {
     case files([URL])
@@ -58,6 +96,7 @@ final class FerryModel: ObservableObject {
     /// The Recent item just copied again, which shows "Copied" for a moment.
     @Published private(set) var copiedActivityID: UUID?
     @Published private(set) var busy: String?
+    @Published private(set) var transfers: [Transfer] = []
     @Published var lastError: String?
     @Published var selectedPeerID: String?
     @Published private(set) var listening = false
@@ -286,10 +325,10 @@ final class FerryModel: ObservableObject {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         let name = "Clipboard \(formatter.string(from: Date())).png"
-        perform("Sending image…") { [deviceID, port] in
+        perform("Sending image…", transfer: beginTransfer("Clipboard image", incoming: false, peer: peer, total: Int64(png.count))) { [deviceID, port] meter in
             try await Outbox.send(to: endpoint, header: ["type": "file", "name": name, "clip": true],
                                   peer: peer, myID: deviceID, myPort: port, size: Int64(png.count)) { wire in
-                try await wire.send(png)
+                try await Outbox.write(png, to: wire, meter: meter)
             }
         } done: { [weak self] in
             self?.record(Activity(incoming: false, title: "Image to \(peer.name)", detail: "From the clipboard", fileURL: nil))
@@ -299,7 +338,7 @@ final class FerryModel: ObservableObject {
     func sendText(_ text: String) {
         guard let (peer, endpoint) = target() else { return }
         let data = Data(text.utf8)
-        perform("Sending clipboard…") { [deviceID, port] in
+        perform("Sending clipboard…") { [deviceID, port] _ in
             try await Outbox.send(to: endpoint, header: ["type": "text", "clip": true],
                                   peer: peer, myID: deviceID, myPort: port, size: Int64(data.count)) { wire in
                 try await wire.send(data)
@@ -324,10 +363,11 @@ final class FerryModel: ObservableObject {
         guard !files.isEmpty, let (peer, endpoint) = target() else { return }
         for url in files {
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 }.map(Int64.init) ?? 0
-            perform("Sending \(url.lastPathComponent)…") { [deviceID, port] in
+            let transfer = beginTransfer(url.lastPathComponent, incoming: false, peer: peer, total: size)
+            perform("Sending \(url.lastPathComponent)…", transfer: transfer) { [deviceID, port] meter in
                 try await Outbox.send(to: endpoint, header: ["type": "file", "name": url.lastPathComponent],
                                       peer: peer, myID: deviceID, myPort: port, size: size) { wire in
-                    try await Outbox.stream(url, to: wire)
+                    try await Outbox.stream(url, to: wire, meter: meter)
                 }
             } done: { [weak self] in
                 self?.record(Activity(incoming: false, title: url.lastPathComponent, detail: "To \(peer.name)", fileURL: url))
@@ -342,10 +382,15 @@ final class FerryModel: ObservableObject {
         guard let (peer, endpoint) = target() else { throw WireError.refused(lastError ?? "Pair a phone first.") }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 }.map(Int64.init) ?? 0
         busy = "Sending \(name)…"
-        defer { busy = nil }
+        let meter = beginTransfer(name, incoming: false, peer: peer, total: size)
+        startTransfer(meter)
+        defer {
+            busy = nil
+            endTransfer(meter)
+        }
         try await Outbox.send(to: endpoint, header: ["type": "file", "name": name],
                               peer: peer, myID: deviceID, myPort: port, size: size) { wire in
-            try await Outbox.stream(url, to: wire)
+            try await Outbox.stream(url, to: wire, meter: meter)
         }
         record(Activity(incoming: false, title: name, detail: "To \(peer.name) · Shared", fileURL: nil))
         return peer.name
@@ -380,20 +425,47 @@ final class FerryModel: ObservableObject {
     /// Runs transfers one after another so the status line stays meaningful.
     private var queueTail: Task<Void, Never>?
 
-    private func perform(_ label: String, _ work: @escaping () async throws -> Void, done: @escaping () -> Void) {
+    /// [transfer] is shown as waiting until its turn comes, then with its progress.
+    private func perform(_ label: String, transfer: TransferMeter? = nil,
+                         _ work: @escaping (TransferMeter?) async throws -> Void, done: @escaping () -> Void) {
         let previous = queueTail
         queueTail = Task { @MainActor in
             await previous?.value
             busy = label
             lastError = nil
+            if let transfer { startTransfer(transfer) }
             do {
-                try await work()
+                try await work(transfer)
                 done()
             } catch {
                 lastError = "Couldn't send: \(error.localizedDescription)"
             }
+            if let transfer { endTransfer(transfer) }
             busy = nil
         }
+    }
+
+    // MARK: - Transfer progress
+
+    /// Lists a transfer as waiting; [startTransfer] begins its progress, [endTransfer] removes it.
+    func beginTransfer(_ name: String, incoming: Bool, peer: Peer, total: Int64) -> TransferMeter {
+        let transfer = Transfer(name: name, incoming: incoming, peerName: peer.name, total: total)
+        transfers.append(transfer)
+        return TransferMeter(id: transfer.id, total: total)
+    }
+
+    func startTransfer(_ meter: TransferMeter) {
+        guard let index = transfers.firstIndex(where: { $0.id == meter.id }) else { return }
+        transfers[index].startedAt = Date()
+    }
+
+    func updateTransfer(_ id: UUID, done: Int64) {
+        guard let index = transfers.firstIndex(where: { $0.id == id }), done > transfers[index].done else { return }
+        transfers[index].done = done
+    }
+
+    func endTransfer(_ meter: TransferMeter) {
+        transfers.removeAll { $0.id == meter.id }
     }
 
     // MARK: - Helpers

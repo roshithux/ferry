@@ -49,7 +49,12 @@ object Inbox {
             }
             "file" -> {
                 val name = header.optString("name").substringAfterLast('/').ifBlank { "Ferry file" }
-                val uri = saveToDownloads(wire, name, size)
+                val meter = Ferry.beginTransfer(name, incoming = true, macName = mac.name, total = size)
+                val uri = try {
+                    saveToDownloads(wire, name, size, meter)
+                } finally {
+                    Ferry.endTransfer(meter)
+                }
                 Ferry.receivedFile(uri, name, mac, toClipboard = header.optBoolean("clip"))
             }
             else -> {
@@ -61,7 +66,7 @@ object Inbox {
     }
 
     /** Streams the payload into Download/Ferry. MediaStore renames it if the name is taken. */
-    private fun saveToDownloads(wire: Wire, name: String, size: Long): Uri {
+    private fun saveToDownloads(wire: Wire, name: String, size: Long, meter: TransferMeter): Uri {
         val extension = name.substringAfterLast('.', "").lowercase()
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -73,7 +78,7 @@ object Inbox {
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IOException("Couldn't create the file in Downloads.")
         try {
-            (resolver.openOutputStream(uri) ?: throw IOException("Couldn't write to Downloads.")).use { wire.readPayload(size, it) }
+            (resolver.openOutputStream(uri) ?: throw IOException("Couldn't write to Downloads.")).use { wire.readPayload(size, it, meter) }
             resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
         } catch (e: Exception) {
             resolver.delete(uri, null, null)

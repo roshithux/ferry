@@ -14,7 +14,7 @@ struct FerryApp: App {
         MenuBarExtra {
             MenuView(model: model)
         } label: {
-            Image(systemName: model.busy == nil ? "arrow.left.arrow.right.circle" : "arrow.left.arrow.right.circle.fill")
+            Image(systemName: model.busy == nil && model.transfers.isEmpty ? "arrow.left.arrow.right.circle" : "arrow.left.arrow.right.circle.fill")
         }
         .menuBarExtraStyle(.window)
     }
@@ -78,7 +78,8 @@ struct MenuView: View {
                 dropZone
             }
 
-            if let busy = model.busy {
+            ForEach(model.transfers) { TransferRow(transfer: $0) }
+            if let busy = model.busy, model.transfers.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(busy).font(.caption)
@@ -203,10 +204,74 @@ struct MenuView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(item.fileURL == nil && item.text == nil)
+                // Rows with nothing to open stay clickable (and do nothing) so they don't look disabled.
                 .help(item.fileURL != nil ? "Show in Finder" : item.text != nil ? "Copy again" : "")
             }
         }
+    }
+}
+
+/// One file being sent or received: name, progress bar, amount, speed and time left.
+struct TransferRow: View {
+    let transfer: Transfer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: transfer.incoming ? "arrow.down.circle" : "arrow.up.circle")
+                    .foregroundStyle(transfer.incoming ? .blue : .secondary)
+                Text(transfer.name).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                if transfer.startedAt != nil {
+                    Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if transfer.startedAt == nil {
+                ProgressView().progressViewStyle(.linear)
+            } else {
+                ProgressView(value: fraction)
+            }
+            Text(detail)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var fraction: Double {
+        transfer.total > 0 ? min(1, Double(transfer.done) / Double(transfer.total)) : 1
+    }
+
+    private var detail: String {
+        let direction = transfer.incoming ? "From \(transfer.peerName)" : "To \(transfer.peerName)"
+        guard let started = transfer.startedAt else { return "Waiting · \(direction)" }
+        var parts = ["\(bytes(transfer.done)) of \(bytes(transfer.total))"]
+        let elapsed = Date().timeIntervalSince(started)
+        // Speed settles after the first moment; before that it jumps around too much to help.
+        if elapsed >= 1, transfer.done > 0 {
+            let speed = Double(transfer.done) / elapsed
+            parts.append("\(bytes(Int64(speed)))/s")
+            let left = Double(transfer.total - transfer.done) / speed
+            if left >= 1 { parts.append(timeLeft(left)) }
+        } else {
+            parts.append(direction)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    private func timeLeft(_ seconds: Double) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.unitsStyle = .abbreviated
+        formatter.allowedUnits = seconds >= 60 ? [.hour, .minute] : [.second]
+        formatter.maximumUnitCount = 2
+        return "\(formatter.string(from: seconds.rounded(.up)) ?? "") left"
     }
 }
 

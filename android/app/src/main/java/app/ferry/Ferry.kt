@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
@@ -17,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -25,6 +27,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A Mac advertising Ferry on this Wi-Fi. */
 data class MacService(val id: String, val name: String, val host: String, val port: Int)
@@ -39,6 +42,35 @@ data class Activity(
     val text: String? = null,
 )
 
+/** A file on its way to or from the Mac, shown with a progress bar. */
+data class Transfer(
+    val id: Int,
+    val name: String,
+    val incoming: Boolean,
+    val macName: String,
+    val total: Long,
+    val done: Long = 0,
+    val startedAt: Long = SystemClock.elapsedRealtime(),
+)
+
+/** Counts bytes as they move and passes the total on a few times a second. */
+class TransferMeter(val id: Int, private val total: Long) {
+    private var done = 0L
+    private var lastReport = 0L
+
+    fun add(count: Int) {
+        done += count
+        val now = SystemClock.elapsedRealtime()
+        if (done < total && now - lastReport < REPORT_EVERY_MS) return
+        lastReport = now
+        Ferry.updateTransfer(id, done)
+    }
+
+    private companion object {
+        const val REPORT_EVERY_MS = 150L
+    }
+}
+
 /** App-wide state and the send/receive operations shared by the service, activities and tile. */
 object Ferry {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -47,6 +79,8 @@ object Ferry {
     val paired = MutableStateFlow<PairedMac?>(null)
     val activity = MutableStateFlow<List<Activity>>(emptyList())
     val busy = MutableStateFlow<String?>(null)
+    val transfers = MutableStateFlow<List<Transfer>>(emptyList())
+    private val nextTransferId = AtomicInteger(1)
 
     @Volatile var serverPort = 0
     @Volatile var discovery: Discovery? = null
@@ -111,7 +145,7 @@ object Ferry {
 
     suspend fun sendText(text: String) {
         val bytes = text.toByteArray(Charsets.UTF_8)
-        send("Sending clipboard…", "text", bytes.size.toLong(), { it.put("clip", true) }) { it.writePayload(bytes) }
+        send("Sending clipboard…", "text", bytes.size.toLong(), { it.put("clip", true) }) { wire, _ -> wire.writePayload(bytes) }
         record(Activity(false, "Clipboard to ${paired.value?.name ?: "Mac"}", preview(text), text = text))
     }
 
@@ -153,9 +187,9 @@ object Ferry {
             size = temp.length()
         }
         try {
-            send("Sending $name…", "file", size, { it.put("name", name).put("clip", clip) }) { wire ->
+            send("Sending $name…", "file", size, { it.put("name", name).put("clip", clip) }, progressName = name) { wire, meter ->
                 val input = temp?.inputStream() ?: resolver.openInputStream(uri) ?: throw IOException("Couldn't open $name.")
-                input.use { wire.writePayload(it) }
+                input.use { wire.writePayload(it, meter) }
             }
         } finally {
             temp?.delete()
@@ -178,10 +212,12 @@ object Ferry {
         type: String,
         size: Long,
         extra: (JSONObject) -> Unit,
-        body: (Wire) -> Unit,
+        progressName: String? = null,
+        body: (Wire, TransferMeter?) -> Unit,
     ) = sendLock.withLock {
         val mac = paired.value ?: throw IOException("Pair with your Mac first.")
         busy.value = label
+        val meter = progressName?.let { beginTransfer(it, incoming = false, macName = mac.name, total = size) }
         try {
             withContext(Dispatchers.IO) {
                 connect(mac).use { wire ->
@@ -189,14 +225,34 @@ object Ferry {
                         .put("token", mac.token).put("port", serverPort).put("size", size)
                     extra(header)
                     wire.writeHeader(header)
-                    body(wire)
+                    body(wire, meter)
                     val reply = wire.readHeader()
                     if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "${mac.name} refused the transfer."))
                 }
             }
         } finally {
+            meter?.let(::endTransfer)
             busy.value = null
         }
+    }
+
+    // Transfer progress
+
+    fun beginTransfer(name: String, incoming: Boolean, macName: String, total: Long): TransferMeter {
+        val transfer = Transfer(nextTransferId.getAndIncrement(), name, incoming, macName, total)
+        transfers.update { it + transfer }
+        Notifications.transferProgress(app, transfer)
+        return TransferMeter(transfer.id, total)
+    }
+
+    fun updateTransfer(id: Int, done: Long) {
+        val list = transfers.updateAndGet { list -> list.map { if (it.id == id && done > it.done) it.copy(done = done) else it } }
+        list.firstOrNull { it.id == id }?.let { Notifications.transferProgress(app, it) }
+    }
+
+    fun endTransfer(meter: TransferMeter) {
+        transfers.update { list -> list.filterNot { it.id == meter.id } }
+        Notifications.transferEnded(app, meter.id)
     }
 
     private fun connect(mac: PairedMac): Wire {

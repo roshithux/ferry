@@ -270,6 +270,7 @@ private fun PairedScreen(mac: PairedMac, online: Boolean) {
     val context = LocalContext.current
     val activity by Ferry.activity.collectAsStateWithLifecycle()
     val busy by Ferry.busy.collectAsStateWithLifecycle()
+    val transfers by Ferry.transfers.collectAsStateWithLifecycle()
     var batteryRestricted by remember { mutableStateOf(isBatteryRestricted(context)) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { batteryRestricted = isBatteryRestricted(context) }
 
@@ -311,7 +312,8 @@ private fun PairedScreen(mac: PairedMac, online: Boolean) {
                             Text("Send files")
                         }
                     }
-                    busy?.let { label ->
+                    transfers.forEach { TransferRow(it) }
+                    busy?.takeIf { transfers.isEmpty() }?.let { label ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
