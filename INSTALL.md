@@ -29,8 +29,9 @@ You need **Ferry.app** on the Mac and **Ferry.apk** on the phone.
 ## Pairing
 
 1. Put both on the same Wi-Fi with Ferry open on each.
-2. On the phone, tap the Mac's name. Check that the code on both screens matches, then click
-   **Allow** on the Mac.
+2. The Ferry window on the Mac shows a QR code. On the phone, open Ferry and point the camera at it
+   (allow camera access the first time). That's it: they're paired.
+3. To pair another phone later, open the Ferry window and use **Pair another phone**.
 
 ## Sending
 

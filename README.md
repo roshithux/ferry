@@ -10,8 +10,7 @@ Send files and clipboard text between an Android phone and a Mac on the same Wi-
 ## Using it
 
 1. Start Ferry on the Mac (an icon appears in the menu bar).
-2. Open Ferry on the phone and tap the Mac in the list.
-3. The Mac asks "Pair with <phone>?" and shows a 4-digit code. Check it matches the phone, then click Allow.
+2. The Ferry window shows a QR code. Open Ferry on the phone and scan it.
 
 After that:
 
@@ -39,11 +38,14 @@ One request per TCP connection:
 
 | type | header fields | payload |
 |---|---|---|
-| `pair` | `id`, `name`, `port`, `code` | none; reply adds `id`, `name`, `token` |
+| `pair` | `id`, `name`, `port`, `key` | none; reply adds `id`, `name`, `token` |
+| `ping` | `id`, `token`, `port`, `size` 0 | none; checks the other side is reachable and still paired (reply `code: "unpaired"` if not) |
+| `unpair` | `id`, `token`, `port`, `size` 0 | none; the other side forgot this device |
 | `text` | `id`, `token`, `port`, `size`, `clip` | UTF-8 text (max 10 MB) |
 | `file` | `id`, `token`, `port`, `size`, `name`, `clip` | file bytes; with `clip`, an image also goes on the receiver's clipboard |
 
-Pairing is sent by the phone. The Mac asks its user to allow it, then returns a random token that both sides
+Pairing is sent by the phone after it scans the Mac's QR code (`ferry://pair?v=1&id=…&name=…&hosts=…&port=…&key=…`).
+The one-time `key` from the code lets the pairing through, and the Mac returns a random token that both sides
 store. Every later request carries the sender's `id` and the shared `token`; anything else is refused.
 
 **Not yet encrypted.** Traffic is authenticated by the token but travels in the clear on the local network.
