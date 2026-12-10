@@ -24,7 +24,10 @@ class Discovery(context: Context, private val port: Int) {
     private var browse: Browse? = null
     private val handler = Handler(Looper.getMainLooper())
 
-    private val registration = object : NsdManager.RegistrationListener {
+    /** A new listener for each announcement: NsdManager won't reuse one until the old one is gone. */
+    private var registration: NsdManager.RegistrationListener? = null
+
+    private fun newRegistration() = object : NsdManager.RegistrationListener {
         override fun onServiceRegistered(info: NsdServiceInfo) = Unit
         override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
         override fun onRegistrationFailed(info: NsdServiceInfo, error: Int) { Log.w(TAG, "Advertising failed: $error") }
@@ -67,8 +70,16 @@ class Discovery(context: Context, private val port: Int) {
             setAttribute("name", Ferry.deviceName)
             setAttribute("kind", "android")
         }
-        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, registration)
+        val listener = newRegistration()
+        registration = listener
+        nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
         startBrowsing()
+    }
+
+    /** Announces this phone again and searches again, after the Wi-Fi came back. */
+    fun restart() {
+        stop()
+        start()
     }
 
     /**
@@ -83,7 +94,8 @@ class Discovery(context: Context, private val port: Int) {
 
     fun stop() {
         synchronized(this) { reset() }
-        runCatching { nsd.unregisterService(registration) }
+        registration?.let { runCatching { nsd.unregisterService(it) } }
+        registration = null
         Ferry.macs.value = emptyMap()
     }
 

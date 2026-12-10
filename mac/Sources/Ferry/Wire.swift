@@ -4,11 +4,14 @@ import Network
 enum WireError: LocalizedError {
     case closed
     case refused(String)
+    /// The other device no longer has this pairing.
+    case unpaired
 
     var errorDescription: String? {
         switch self {
         case .closed: return "The connection closed early."
         case .refused(let reason): return reason
+        case .unpaired: return "The phone isn't paired with this Mac any more. Pair again."
         }
     }
 }

@@ -31,13 +31,22 @@ object Inbox {
         val header = wire.readHeader()
         val mac = Ferry.paired.value
         if (mac == null || header.optString("id") != mac.id || header.optString("token") != mac.token) {
-            wire.writeHeader(failure("This Mac isn't paired with the phone. Pair again from the phone."))
+            wire.writeHeader(failure("This Mac isn't paired with the phone. Pair again from the phone.").put("code", "unpaired"))
             return
         }
         Ferry.rememberMacAddress(wire.remoteHost, header.optInt("port"))
+        Ferry.heardFromMac()
         val size = header.optLong("size")
 
         when (header.optString("type")) {
+            // The Mac checking that this phone is here and still paired.
+            "ping" -> Unit
+            // Forget was clicked on the Mac: drop the pairing here too and show the scanner.
+            "unpair" -> {
+                wire.writeHeader(JSONObject().put("ok", true))
+                Ferry.macForgotPhone(mac)
+                return
+            }
             "text" -> {
                 if (size > MAX_TEXT) {
                     wire.writeHeader(failure("That text is too long to send."))

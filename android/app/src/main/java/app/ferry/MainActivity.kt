@@ -13,69 +13,63 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -90,32 +84,51 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Ferry.startService(this)
-        setContent { FerryTheme { FerryScreen() } }
+        setContent {
+            FerryTheme {
+                SystemBarIcons(this)
+                FerryScreen()
+            }
+        }
     }
 }
 
+/** Dark icons on the light theme, light icons on the dark one. */
 @Composable
-fun FerryTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
-    val colors = when {
-        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
+private fun SystemBarIcons(activity: ComponentActivity) {
+    val dark = FerryColors.isDark
+    DisposableEffect(dark) {
+        val transparent = android.graphics.Color.TRANSPARENT
+        val style = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
+        activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+        onDispose {}
     }
-    MaterialTheme(colorScheme = colors, content = content)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private const val SEARCH_RETRY_MS = 15_000L
+
+/**
+ * One screen, after the Figma design: large title and menu button, a big rounded panel
+ * (the QR scanner until paired, then the Mac with its send buttons), and Recent below.
+ */
 @Composable
 private fun FerryScreen() {
     val context = LocalContext.current
     val paired by Ferry.paired.collectAsStateWithLifecycle()
     val macs by Ferry.macs.collectAsStateWithLifecycle()
+    val reachable by Ferry.macReachable.collectAsStateWithLifecycle()
+    val checking by Ferry.checkingMac.collectAsStateWithLifecycle()
+
+    // Pairing state, shared by the scanner and the menu's "Pair without camera".
+    var scannedLink by remember { mutableStateOf<PairingLink?>(null) }
+    var codePairing by remember { mutableStateOf<Pair<MacService, String>?>(null) }
+    var pairError by remember { mutableStateOf<String?>(null) }
+    var scanAttempt by remember { mutableIntStateOf(0) }
 
     // Coming back to the app: search again if a Mac is missing. A found paired Mac needs nothing.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        if (!Ferry.isMacOnline(Ferry.paired.value, Ferry.macs.value)) Ferry.discovery?.refresh()
+        Ferry.checkMacSoon()
+        if (!Ferry.macReachable.value) Ferry.discovery?.refresh()
     }
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -127,71 +140,8 @@ private fun FerryScreen() {
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Ferry") },
-                actions = { paired?.let { OverflowMenu(it) } },
-            )
-        },
-    ) { padding ->
-        Box(Modifier.padding(padding)) {
-            val mac = paired
-            if (mac == null) PairingScreen(macs.values.sortedBy { it.name }) else PairedScreen(mac, Ferry.isMacOnline(mac, macs))
-        }
-    }
-}
-
-@Composable
-private fun OverflowMenu(mac: PairedMac) {
-    val context = LocalContext.current
-    var open by remember { mutableStateOf(false) }
-    var showTips by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { open = true }) {
-            Icon(Icons.Filled.MoreVert, contentDescription = "More options")
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(
-                text = { Text("Quicker ways to send") },
-                onClick = {
-                    open = false
-                    showTips = true
-                },
-            )
-            if (Build.VERSION.SDK_INT >= 33) {
-                DropdownMenuItem(
-                    text = { Text("Add Quick Settings tile") },
-                    onClick = {
-                        open = false
-                        requestTile(context)
-                    },
-                )
-            }
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = { Text("Unpair ${mac.name}") },
-                onClick = {
-                    open = false
-                    Ferry.unpair()
-                },
-            )
-        }
-    }
-    if (showTips) QuickerWaysDialog(onDismiss = { showTips = false })
-}
-
-// Pairing
-
-private const val SEARCH_RETRY_MS = 15_000L
-
-@Composable
-private fun PairingScreen(macs: List<MacService>) {
-    var pairing by remember { mutableStateOf<Pair<MacService, String>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    // Nothing found yet: keep trying, so a Mac that appears shows up without restarting Ferry.
-    val searching = macs.isEmpty()
+    // Unpaired with no Mac found yet: keep searching, so the "Pair without camera" list fills in.
+    val searching = paired == null && macs.isEmpty()
     LaunchedEffect(searching) {
         while (searching) {
             delay(SEARCH_RETRY_MS)
@@ -199,56 +149,71 @@ private fun PairingScreen(macs: List<MacService>) {
         }
     }
 
-    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Text("Pair with your Mac", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.size(4.dp))
-            Text(
-                "Start Ferry on your Mac. Both devices need to be on the same Wi-Fi.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(FerryColors.background)
+            .windowInsetsPadding(WindowInsets.statusBars)
+    ) {
+        LargeTitleBar("Ferry") {
+            MenuButton(
+                mac = paired,
+                macs = macs.values.sortedBy { it.name },
+                onPickMac = { mac ->
+                    pairError = null
+                    codePairing = mac to (1000..9999).random().toString()
+                },
             )
         }
-        error?.let { message -> item { NoticeCard(message, isError = true) } }
-        if (macs.isEmpty()) {
-            item {
-                Row(Modifier.padding(vertical = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Looking for Macs on this Wi-Fi…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-        items(macs, key = { it.id }) { mac ->
-            Card(onClick = {
-                error = null
-                pairing = mac to (1000..9999).random().toString()
-            }) {
-                ListItem(
-                    headlineContent = { Text(mac.name, fontWeight = FontWeight.SemiBold) },
-                    supportingContent = { Text("Tap to pair") },
-                    leadingContent = { FerryBadge() },
-                    colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHighest),
-                )
-            }
-        }
-        if (macs.isNotEmpty()) {
-            item {
-                TextButton(onClick = { Ferry.discovery?.refresh() }) { Text("Search again") }
-            }
-        }
+        HomeList(
+            mac = paired,
+            online = reachable,
+            checking = checking,
+            pairError = pairError,
+            scanAttempt = scanAttempt,
+            onScanned = { link ->
+                pairError = null
+                scannedLink = link
+            },
+        )
     }
 
-    pairing?.let { (mac, code) ->
+    scannedLink?.let { link ->
+        LaunchedEffect(link) {
+            try {
+                Ferry.pair(link)
+            } catch (e: Exception) {
+                pairError = e.message ?: "Pairing didn't finish. Please try again."
+                scanAttempt++
+            }
+            scannedLink = null
+        }
+        AlertDialog(
+            shape = FerryShapes.dialog,
+            onDismissRequest = {},
+            title = { Text("Pairing with ${link.name}") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Connecting over Wi-Fi…")
+                }
+            },
+            confirmButton = {},
+        )
+    }
+
+    codePairing?.let { (mac, code) ->
         LaunchedEffect(mac.id, code) {
             try {
                 Ferry.pair(mac, code)
             } catch (e: Exception) {
-                error = e.message ?: "Pairing didn't finish. Please try again."
+                pairError = e.message ?: "Pairing didn't finish. Please try again."
             }
-            pairing = null
+            codePairing = null
         }
         AlertDialog(
+            shape = FerryShapes.dialog,
             onDismissRequest = {},
             title = { Text("Confirm on your Mac") },
             text = {
@@ -258,22 +223,124 @@ private fun PairingScreen(macs: List<MacService>) {
                 }
             },
             confirmButton = {},
-            dismissButton = { TextButton(onClick = { pairing = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { codePairing = null }) { Text("Cancel") } },
         )
     }
 }
 
-// Paired
-
 @Composable
-private fun PairedScreen(mac: PairedMac, online: Boolean) {
+private fun HomeList(
+    mac: PairedMac?,
+    online: Boolean,
+    checking: Boolean,
+    pairError: String?,
+    scanAttempt: Int,
+    onScanned: (PairingLink) -> Unit,
+) {
     val context = LocalContext.current
     val activity by Ferry.activity.collectAsStateWithLifecycle()
-    val busy by Ferry.busy.collectAsStateWithLifecycle()
-    val transfers by Ferry.transfers.collectAsStateWithLifecycle()
+    var recentOpen by rememberSaveable { mutableStateOf(true) }
     var batteryRestricted by remember { mutableStateOf(isBatteryRestricted(context)) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { batteryRestricted = isBatteryRestricted(context) }
 
+    LazyColumn(
+        contentPadding = PaddingValues(bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 24.dp),
+    ) {
+        item {
+            if (mac == null) {
+                FerryPanel(Modifier.height(FerrySpacing.panelHeight)) {
+                    // A new scanner after a failed attempt, so the same code can be read again.
+                    key(scanAttempt) { ScannerPanel(onScanned) }
+                }
+            } else {
+                FerryPanel { MacPanel(mac, online, checking) }
+            }
+        }
+
+        if (mac == null && pairError != null) {
+            item {
+                Spacer(Modifier.height(12.dp))
+                FerryNotice(pairError, isError = true)
+            }
+        }
+        if (mac != null && batteryRestricted) {
+            item {
+                Spacer(Modifier.height(12.dp))
+                FerryNotice(
+                    "Android may stop Ferry in the background, so the Mac can't send to this phone.",
+                    action = "Allow background" to { requestBatteryExemption(context) },
+                )
+            }
+        }
+
+        item {
+            Spacer(Modifier.height(FerrySpacing.sectionTop))
+            SectionHeaderRow("Recent", expanded = recentOpen, onToggle = { recentOpen = !recentOpen })
+        }
+        if (recentOpen) {
+            if (activity.isEmpty()) {
+                item {
+                    Text(
+                        if (mac == null) "Files and clipboard items you send or receive will show up here once you pair with your Mac."
+                        else "Nothing sent yet. Send your clipboard or a file to ${mac.name}, or share to Ferry from any app.",
+                        style = FerryType.subheadline,
+                        color = FerryColors.secondaryLabel,
+                        modifier = Modifier.padding(horizontal = FerrySpacing.screen, vertical = 8.dp),
+                    )
+                }
+            }
+            itemsIndexed(activity, key = { _, item -> item.time.toString() + item.title }) { index, item ->
+                val tapLabel = when {
+                    item.uri != null -> "Open"
+                    item.text != null -> "Copy again"
+                    else -> null
+                }
+                RecentRow(
+                    title = item.title,
+                    detail = item.detail,
+                    incoming = item.incoming,
+                    showDivider = index < activity.lastIndex,
+                    onClickLabel = tapLabel,
+                    onClick = tapLabel?.let { { Ferry.open(context, item) } },
+                )
+            }
+        }
+    }
+}
+
+/** The camera, live inside the panel until a Mac's QR code is read. */
+@Composable
+private fun ScannerPanel(onScanned: (PairingLink) -> Unit) {
+    var hint by remember { mutableStateOf<String?>(null) }
+    Box(Modifier.fillMaxSize()) {
+        QrScanner(
+            onScan = { text ->
+                val link = PairingLink.parse(text)
+                if (link != null) onScanned(link) else hint = "That's not a Ferry code. Scan the one in Ferry's window on the Mac."
+            },
+            modifier = Modifier.fillMaxSize(),
+            cornerRadius = FerrySpacing.panelRadius,
+        )
+        Text(
+            hint ?: "Scan the QR code in Ferry on your Mac",
+            style = FerryType.footnote,
+            color = Color.White,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000))))
+                .padding(start = 20.dp, end = 20.dp, top = 28.dp, bottom = 18.dp),
+        )
+    }
+}
+
+/** The paired Mac: name, whether it's on this Wi-Fi, send buttons and transfers. */
+@Composable
+private fun MacPanel(mac: PairedMac, online: Boolean, checking: Boolean) {
+    val context = LocalContext.current
+    val busy by Ferry.busy.collectAsStateWithLifecycle()
+    val transfers by Ferry.transfers.collectAsStateWithLifecycle()
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
             val label = if (uris.size == 1) "File sent to ${mac.name}" else "${uris.size} files sent to ${mac.name}"
@@ -281,90 +348,152 @@ private fun PairedScreen(mac: PairedMac, online: Boolean) {
         }
     }
 
-    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        FerryBadge()
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(mac.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    if (online) Icons.Filled.CheckCircle else Icons.Filled.Info,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    if (online) "On this Wi-Fi" else "Not found on this Wi-Fi",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { Ferry.sendClipboard(context) }, modifier = Modifier.weight(1f)) {
-                            Text("Send clipboard")
-                        }
-                        OutlinedButton(onClick = { pickFiles.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                            Text("Send files")
-                        }
-                    }
-                    transfers.forEach { TransferRow(it) }
-                    busy?.takeIf { transfers.isEmpty() }?.let { label ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(8.dp))
-                            Text(label, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
+    // A file on its way proves the Mac is here, even between checks.
+    val connected = online || transfers.isNotEmpty()
+    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(FerryColors.avatar),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(painterResource(R.drawable.ic_computer), contentDescription = null, tint = FerryColors.label, modifier = Modifier.size(24.dp))
             }
-        }
-
-        if (batteryRestricted) {
-            item {
-                NoticeCard(
-                    "Android may stop Ferry in the background, so the Mac can't send to this phone.",
-                    action = "Allow background" to { requestBatteryExemption(context) },
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(mac.name, style = FerryType.headline, color = FerryColors.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    when {
+                        connected -> "● Connected"
+                        checking -> "Looking for it…"
+                        else -> "○ Not reachable"
+                    },
+                    style = FerryType.footnote,
+                    color = FerryColors.secondaryLabel,
                 )
             }
         }
-
-        if (activity.isNotEmpty()) {
-            item { Text("Recent", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp)) }
-            items(activity, key = { it.time.toString() + it.title }) { item ->
-                val tapLabel = when {
-                    item.uri != null -> "Open"
-                    item.text != null -> "Copy again"
-                    else -> null
-                }
-                ListItem(
-                    headlineContent = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = item.detail.takeIf { it.isNotEmpty() }?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
-                    leadingContent = {
-                        Icon(
-                            if (item.incoming) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp,
-                            contentDescription = if (item.incoming) "Received" else "Sent",
-                        )
-                    },
-                    modifier = if (tapLabel != null) {
-                        Modifier.clickable(onClickLabel = tapLabel) { Ferry.open(context, item) }
-                    } else {
-                        Modifier
-                    },
-                )
+        // Only offer to send while the Mac answers; otherwise say how to get it back.
+        if (connected) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CapsuleButton("Send clipboard", prominent = true, modifier = Modifier.weight(1f)) { Ferry.sendClipboard(context) }
+                CapsuleButton("Send files", prominent = false, modifier = Modifier.weight(1f)) { pickFiles.launch(arrayOf("*/*")) }
+            }
+        } else if (!checking) {
+            Text(
+                "Open Ferry on ${mac.name} and connect both to the same Wi-Fi. They reconnect by themselves.",
+                style = FerryType.subheadline,
+                color = FerryColors.secondaryLabel,
+            )
+        }
+        transfers.forEach { TransferRow(it) }
+        busy?.takeIf { transfers.isEmpty() }?.let { label ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(label, style = FerryType.footnote, color = FerryColors.secondaryLabel)
             }
         }
-
     }
+}
+
+/** The round button at the top right, with Ferry's menu. */
+@Composable
+private fun MenuButton(mac: PairedMac?, macs: List<MacService>, onPickMac: (MacService) -> Unit) {
+    val context = LocalContext.current
+    var open by remember { mutableStateOf(false) }
+    var showTips by remember { mutableStateOf(false) }
+    var showMacs by remember { mutableStateOf(false) }
+    val theme by Ferry.theme.collectAsStateWithLifecycle()
+    var themeOpen by remember { mutableStateOf(false) }
+    Box {
+        GlassMenuButton(contentDescription = "More options") {
+            themeOpen = false
+            open = true
+        }
+        FerryMenu(expanded = open, onDismiss = { open = false }) {
+            if (mac == null) {
+                FerryMenuItem("Pair without camera", Icons.Outlined.Search) {
+                    open = false
+                    showMacs = true
+                }
+            }
+            FerryMenuItem("Quicker ways to send", Icons.Outlined.Info) {
+                open = false
+                showTips = true
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                FerryMenuItem("Add Quick Settings tile", Icons.Outlined.Add) {
+                    open = false
+                    requestTile(context)
+                }
+            }
+            FerryMenuSeparator()
+            FerryMenuSubmenu("Theme", value = theme.label, open = themeOpen, onToggle = { themeOpen = !themeOpen }) {
+                ThemeChoice.entries.forEach { choice ->
+                    FerryMenuItem(choice.label, checked = theme == choice) {
+                        open = false
+                        Ferry.setTheme(choice)
+                    }
+                }
+            }
+            if (mac != null) {
+                FerryMenuSeparator()
+                FerryMenuItem("Unpair ${mac.name}", Icons.Outlined.Delete, destructive = true) {
+                    open = false
+                    Ferry.unpair()
+                }
+            }
+        }
+    }
+    if (showTips) QuickerWaysDialog(onDismiss = { showTips = false })
+    if (showMacs) {
+        PickMacDialog(
+            macs = macs,
+            onPick = {
+                showMacs = false
+                onPickMac(it)
+            },
+            onDismiss = { showMacs = false },
+        )
+    }
+}
+
+/** Fallback when the camera can't be used, and for Macs running an older Ferry. */
+@Composable
+private fun PickMacDialog(macs: List<MacService>, onPick: (MacService) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+            shape = FerryShapes.dialog,
+        onDismissRequest = onDismiss,
+        title = { Text("Pair without camera") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (macs.isEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Looking for Macs on this Wi-Fi…", color = FerryColors.secondaryLabel)
+                    }
+                } else {
+                    Text("Pick your Mac, then click Allow on it.", color = FerryColors.secondaryLabel)
+                    macs.forEach { mac ->
+                        TextButton(onClick = { onPick(mac) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(mac.name, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
 private fun QuickerWaysDialog(onDismiss: () -> Unit) {
     AlertDialog(
+            shape = FerryShapes.dialog,
         onDismissRequest = onDismiss,
         title = { Text("Quicker ways to send") },
         text = {
@@ -385,43 +514,18 @@ private fun QuickerWaysDialog(onDismiss: () -> Unit) {
 @Composable
 private fun Shortcut(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = FerryColors.accent)
         Spacer(Modifier.width(12.dp))
-        Text(text, style = MaterialTheme.typography.bodyMedium)
+        Text(text, style = FerryType.subheadline)
     }
 }
 
 @Composable
 private fun Shortcut(icon: androidx.compose.ui.graphics.painter.Painter, text: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = FerryColors.accent)
         Spacer(Modifier.width(12.dp))
-        Text(text, style = MaterialTheme.typography.bodyMedium)
-    }
-}
-
-@Composable
-private fun NoticeCard(message: String, isError: Boolean = false, action: Pair<String, () -> Unit>? = null) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = if (isError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
-        ),
-    ) {
-        Row(Modifier.padding(16.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.Warning, contentDescription = null, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(12.dp))
-            Text(message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-            action?.let { (label, onClick) -> TextButton(onClick = onClick) { Text(label) } }
-        }
-    }
-}
-
-@Composable
-private fun FerryBadge() {
-    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp)) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(painterResource(R.drawable.ic_ferry), contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary)
-        }
+        Text(text, style = FerryType.subheadline)
     }
 }
 

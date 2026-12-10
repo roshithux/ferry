@@ -25,6 +25,7 @@ class FerryService : Service() {
     private var discovery: Discovery? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var statusJob: Job? = null
+    private var watchJob: Job? = null
     private var wifiWatcher: ConnectivityManager.NetworkCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -59,10 +60,11 @@ class FerryService : Service() {
             Ferry.discovery = it
         }
         wifiWatcher = watchWifi()
+        watchJob = Ferry.scope.launch { Ferry.watchMac() }
 
         val notifications = getSystemService(NotificationManager::class.java)
         statusJob = Ferry.scope.launch {
-            combine(Ferry.paired, Ferry.macs) { mac, found -> mac?.name to Ferry.isMacOnline(mac, found) }
+            combine(Ferry.paired, Ferry.macReachable) { mac, reachable -> mac?.name to (mac != null && reachable) }
                 .distinctUntilChanged()
                 .collect { (name, online) ->
                     notifications.notify(Notifications.SERVICE_ID, Notifications.service(this@FerryService, name, online))
@@ -74,6 +76,7 @@ class FerryService : Service() {
 
     override fun onDestroy() {
         statusJob?.cancel()
+        watchJob?.cancel()
         wifiWatcher?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         Ferry.discovery = null
         discovery?.stop()
@@ -83,15 +86,26 @@ class FerryService : Service() {
         super.onDestroy()
     }
 
-    /** Searches again after joining a different Wi-Fi, or rejoining one; the old search won't recover. */
+    /**
+     * Back on Wi-Fi after leaving it (out of range, or a different network): announce this phone
+     * again, search again and check the Mac right away. The old announcement and search don't recover.
+     */
     private fun watchWifi(): ConnectivityManager.NetworkCallback {
         val callback = object : ConnectivityManager.NetworkCallback() {
             private var current: Network? = null
+            private var lost = false
 
             override fun onAvailable(network: Network) {
-                val changed = current != null && current != network
+                val changed = (current != null && current != network) || lost
                 current = network
-                if (changed) discovery?.refresh()
+                lost = false
+                if (changed) discovery?.restart()
+                Ferry.checkMacSoon()
+            }
+
+            override fun onLost(network: Network) {
+                if (network == current) lost = true
+                Ferry.checkMacSoon()
             }
         }
         getSystemService(ConnectivityManager::class.java).registerNetworkCallback(

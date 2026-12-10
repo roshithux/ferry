@@ -18,6 +18,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
@@ -73,6 +79,9 @@ class TransferMeter(val id: Int, private val total: Long) {
 
 /** App-wide state and the send/receive operations shared by the service, activities and tile. */
 object Ferry {
+    private const val CHECK_EVERY_MS = 8_000L
+    private const val RETRY_EVERY_MS = 4_000L
+
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val macs = MutableStateFlow<Map<String, MacService>>(emptyMap())
@@ -80,6 +89,13 @@ object Ferry {
     val activity = MutableStateFlow<List<Activity>>(emptyList())
     val busy = MutableStateFlow<String?>(null)
     val transfers = MutableStateFlow<List<Transfer>>(emptyList())
+    val theme = MutableStateFlow(ThemeChoice.System)
+    /** Whether the paired Mac answered a check (or reached us) just now. Only then can things be sent. */
+    val macReachable = MutableStateFlow(false)
+    /** True until the first check after pairing or starting has finished. */
+    val checkingMac = MutableStateFlow(true)
+    /** Ask [watchMac] to check right away, e.g. when the Wi-Fi comes back. */
+    private val checkNow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val nextTransferId = AtomicInteger(1)
 
     @Volatile var serverPort = 0
@@ -98,35 +114,161 @@ object Ferry {
         Store.init(app)
         paired.value = Store.mac
         activity.value = Store.activity
+        theme.value = Store.theme
+    }
+
+    fun setTheme(choice: ThemeChoice) {
+        Store.theme = choice
+        theme.value = choice
     }
 
     fun startService(context: Context) {
         ContextCompat.startForegroundService(context, Intent(context, FerryService::class.java))
     }
 
-    fun isMacOnline(mac: PairedMac?, found: Map<String, MacService>) = mac != null && found.containsKey(mac.id)
+    fun checkMacSoon() {
+        checkNow.tryEmit(Unit)
+    }
 
-    // Pairing
-
-    suspend fun pair(mac: MacService, code: String) = withContext(Dispatchers.IO) {
-        // The Mac waits for its user to click Allow, so give the reply plenty of time.
-        Wire.connect(mac.host, mac.port, readTimeoutMs = 120_000).use { wire ->
-            wire.writeHeader(
-                JSONObject().put("v", 1).put("type", "pair").put("id", Store.deviceId)
-                    .put("name", deviceName).put("port", serverPort).put("code", code)
-            )
-            val reply = wire.readHeader()
-            if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "Pairing was declined on the Mac."))
-            val paired = PairedMac(reply.getString("id"), reply.getString("name"), reply.getString("token"), mac.host, mac.port)
-            Store.mac = paired
-            this@Ferry.paired.value = paired
-            record(Activity(false, "Paired with ${paired.name}", ""))
+    /**
+     * Checks the paired Mac every few seconds: it has to answer, and still know this phone.
+     * Seeing it announced on the Wi-Fi isn't enough; that can be stale, or the Mac may have
+     * forgotten the phone. Runs while the service does.
+     */
+    suspend fun watchMac() {
+        var failures = 0
+        while (true) {
+            val mac = paired.value
+            if (mac == null) {
+                macReachable.value = false
+                checkingMac.value = true
+                failures = 0
+            } else {
+                when (ping(mac)) {
+                    PingResult.Ok -> {
+                        failures = 0
+                        macReachable.value = true
+                    }
+                    PingResult.Unpaired -> macForgotPhone(mac)
+                    PingResult.Unreachable -> {
+                        // One missed answer can be a busy network; two in a row means it's gone.
+                        failures++
+                        if (failures >= 2 || !macReachable.value) macReachable.value = false
+                    }
+                }
+                if (paired.value == mac) checkingMac.value = false
+            }
+            val wait = if (macReachable.value) CHECK_EVERY_MS else RETRY_EVERY_MS
+            withTimeoutOrNull(wait) { merge(checkNow, paired.drop(1).map { }).first() }
         }
     }
 
-    fun unpair() {
+    private enum class PingResult { Ok, Unpaired, Unreachable }
+
+    private suspend fun ping(mac: PairedMac): PingResult = withContext(Dispatchers.IO) {
+        try {
+            connect(mac, readTimeoutMs = 4_000).use { wire ->
+                wire.writeHeader(
+                    JSONObject().put("v", 1).put("type", "ping").put("id", Store.deviceId)
+                        .put("token", mac.token).put("port", serverPort).put("size", 0)
+                )
+                val reply = wire.readHeader()
+                when {
+                    reply.optBoolean("ok") -> PingResult.Ok
+                    reply.optString("code") == "unpaired" || reply.optString("error").contains("isn't paired") -> PingResult.Unpaired
+                    // An older Mac that doesn't know "ping" has still accepted this phone's token.
+                    else -> PingResult.Ok
+                }
+            }
+        } catch (e: Exception) {
+            PingResult.Unreachable
+        }
+    }
+
+    /** The Mac reached us with the right token, so it's here. */
+    fun heardFromMac() {
+        macReachable.value = true
+        checkingMac.value = false
+    }
+
+    /** The Mac forgot this phone, so the pairing is gone here too: the scanner shows again. */
+    fun macForgotPhone(mac: PairedMac) {
+        if (paired.value?.id != mac.id) return
+        forgetMac()
+        record(Activity(true, "${mac.name} unpaired this phone", "Scan its code to pair again"))
+        toast("${mac.name} unpaired this phone")
+    }
+
+    /** Drops the pairing on this phone only, because the Mac no longer has it. */
+    private fun forgetMac() {
         Store.mac = null
         paired.value = null
+        macReachable.value = false
+        discovery?.refresh()
+    }
+
+    // Pairing
+
+    /** Pairs with a Mac picked from the list; the Mac asks its user to allow it and shows [code]. */
+    suspend fun pair(mac: MacService, code: String) =
+        pair(listOf(mac.host to mac.port), JSONObject().put("code", code))
+
+    /** Pairs with the Mac whose QR code was scanned. Its key lets the pairing through without a prompt. */
+    suspend fun pair(link: PairingLink) {
+        val candidates = buildList {
+            macs.value[link.id]?.let { add(it.host to it.port) }
+            link.hosts.forEach { add(it to link.port) }
+        }.distinct()
+        if (candidates.isEmpty()) throw IOException("Couldn't find ${link.name}. Check that both are on the same Wi-Fi.")
+        pair(candidates, JSONObject().put("key", link.key))
+    }
+
+    private suspend fun pair(candidates: List<Pair<String, Int>>, extra: JSONObject) = withContext(Dispatchers.IO) {
+        var lastError: IOException? = null
+        for ((host, port) in candidates) {
+            val wire = try {
+                // The Mac may wait for its user to click Allow, so give the reply plenty of time.
+                Wire.connect(host, port, readTimeoutMs = 120_000)
+            } catch (e: IOException) {
+                lastError = e
+                continue
+            }
+            wire.use {
+                val header = JSONObject().put("v", 1).put("type", "pair").put("id", Store.deviceId)
+                    .put("name", deviceName).put("port", serverPort)
+                extra.keys().forEach { key -> header.put(key, extra.get(key)) }
+                it.writeHeader(header)
+                val reply = it.readHeader()
+                if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "Pairing was declined on the Mac."))
+                val paired = PairedMac(reply.getString("id"), reply.getString("name"), reply.getString("token"), host, port)
+                Store.mac = paired
+                this@Ferry.paired.value = paired
+                heardFromMac()
+                record(Activity(false, "Paired with ${paired.name}", ""))
+            }
+            return@withContext
+        }
+        throw IOException("Couldn't reach the Mac. Check that Ferry is open on it and both are on the same Wi-Fi.", lastError)
+    }
+
+    fun unpair() {
+        val mac = paired.value
+        Store.mac = null
+        paired.value = null
+        macReachable.value = false
+        // Let the Mac know, so it shows its pairing code again. If it can't be reached, it keeps
+        // the old pairing until a new one replaces it or it's forgotten there.
+        if (mac != null) scope.launch {
+            runCatching {
+                connect(mac).use { wire ->
+                    wire.writeHeader(
+                        JSONObject().put("v", 1).put("type", "unpair").put("id", Store.deviceId)
+                            .put("token", mac.token).put("size", 0)
+                    )
+                    wire.readHeader()
+                }
+            }
+        }
         // Show every Mac on the Wi-Fi right away, in case the running search has gone quiet.
         discovery?.refresh()
     }
@@ -255,7 +397,7 @@ object Ferry {
         Notifications.transferEnded(app, meter.id)
     }
 
-    private fun connect(mac: PairedMac): Wire {
+    private fun connect(mac: PairedMac, readTimeoutMs: Int = 30_000): Wire {
         val candidates = buildList {
             macs.value[mac.id]?.let { add(it.host to it.port) }
             mac.host?.let { add(it to mac.port) }
@@ -263,7 +405,7 @@ object Ferry {
         var lastError: Exception? = null
         for ((host, port) in candidates) {
             try {
-                return Wire.connect(host, port).also { rememberMacAddress(host, port) }
+                return Wire.connect(host, port, readTimeoutMs).also { rememberMacAddress(host, port) }
             } catch (e: IOException) {
                 lastError = e
             }

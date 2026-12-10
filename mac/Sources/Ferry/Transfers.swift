@@ -26,13 +26,26 @@ enum Inbox {
                 return
             }
 
+            // The Share extension asking, before it hands anything over, whether a phone can take it.
+            if header["type"] as? String == "share-check" {
+                guard isLoopback(wire.connection) else { return }
+                try await wire.sendHeader(await model.shareStatus())
+                return
+            }
+
             guard let peer = await model.authenticate(header, host: host) else {
-                try await wire.sendHeader(["ok": false, "error": "This phone isn't paired with the Mac. Pair again."])
+                try await wire.sendHeader(["ok": false, "code": "unpaired", "error": "This phone isn't paired with the Mac. Pair again."])
                 return
             }
             let size = (header["size"] as? NSNumber)?.int64Value ?? 0
 
             switch header["type"] as? String {
+            case "ping":
+                // The phone checking that this Mac is here and still paired.
+                break
+            case "unpair":
+                // The phone unpaired this Mac, so show the pairing code again.
+                await model.forget(peer)
             case "text":
                 guard size <= FerryModel.maxTextSize else {
                     try await wire.sendHeader(["ok": false, "error": "That text is too long to send."])
@@ -73,14 +86,24 @@ enum Inbox {
     }
 
     private static func pair(_ header: [String: Any], host: String?) async -> [String: Any] {
-        guard let id = header["id"] as? String, let name = header["name"] as? String,
-              let code = header["code"] as? String else {
+        guard let id = header["id"] as? String, let name = header["name"] as? String else {
             return ["ok": false, "error": "The pairing request was incomplete."]
         }
         let port = (header["port"] as? NSNumber)?.uint16Value
         let model = await FerryModel.shared
-        guard await model.approvePairing(name: name, code: code) else {
-            return ["ok": false, "error": "Pairing was declined on the Mac."]
+        if let key = header["key"] as? String {
+            // Scanned from the QR code on this Mac's screen, so no need to ask.
+            guard await model.usePairingKey(key) else {
+                return ["ok": false, "error": "That QR code has already been used. Scan the new one on the Mac."]
+            }
+        } else {
+            // Older phones pick the Mac from a list instead; the Mac asks to allow them.
+            guard let code = header["code"] as? String else {
+                return ["ok": false, "error": "The pairing request was incomplete."]
+            }
+            guard await model.approvePairing(name: name, code: code) else {
+                return ["ok": false, "error": "Pairing was declined on the Mac."]
+            }
         }
         let peer = await model.addPeer(id: id, name: name, host: host, port: port)
         return ["ok": true, "id": model.deviceID, "name": model.deviceName, "token": peer.token]
@@ -201,7 +224,64 @@ enum Outbox {
         try await body(wire)
         let reply = try await wire.readHeader()
         guard reply["ok"] as? Bool == true else {
+            if isUnpaired(reply) { throw WireError.unpaired }
             throw WireError.refused(reply["error"] as? String ?? "\(peer.name) refused the transfer.")
         }
+    }
+
+    private static func isUnpaired(_ reply: [String: Any]) -> Bool {
+        reply["code"] as? String == "unpaired" || (reply["error"] as? String)?.contains("isn't paired") == true
+    }
+
+    /// Tells the phone this Mac forgot it. Best effort: tries each address once.
+    static func unpair(endpoints: [NWEndpoint], peer: Peer, myID: String, myPort: UInt16) async {
+        for endpoint in endpoints {
+            let wire = Wire.connect(to: endpoint)
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(5))
+                wire.close()
+            }
+            defer {
+                timeout.cancel()
+                wire.close()
+            }
+            do {
+                try await wire.open()
+                try await wire.sendHeader(["v": 1, "type": "unpair", "id": myID, "token": peer.token, "port": Int(myPort), "size": 0])
+                _ = try await wire.readHeader()
+                return
+            } catch {
+                continue
+            }
+        }
+    }
+
+    enum PingResult { case ok, unpaired, unreachable }
+
+    /// Asks the phone whether it's there and still paired, giving up after a few seconds.
+    static func ping(endpoints: [NWEndpoint], peer: Peer, myID: String, myPort: UInt16) async -> PingResult {
+        for endpoint in endpoints {
+            let wire = Wire.connect(to: endpoint)
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(5))
+                wire.close()
+            }
+            defer {
+                timeout.cancel()
+                wire.close()
+            }
+            do {
+                try await wire.open()
+                try await wire.sendHeader(["v": 1, "type": "ping", "id": myID, "token": peer.token, "port": Int(myPort), "size": 0])
+                let reply = try await wire.readHeader()
+                if reply["ok"] as? Bool == true { return .ok }
+                if isUnpaired(reply) { return .unpaired }
+                // An older phone that doesn't know "ping" has still accepted this Mac's token.
+                return .ok
+            } catch {
+                continue
+            }
+        }
+        return .unreachable
     }
 }

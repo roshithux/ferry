@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -24,6 +25,14 @@ struct FerryApp: App {
 /// also shows the same panel in a normal window: on launch and whenever it's opened again.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
+    private var stateWatch: AnyCancellable?
+    /// What the window is sized for: the full window, or the pairing code (before or after it's ready).
+    private var sizedFor: String?
+
+    private static let width: CGFloat = 320
+    /// Wider while the QR code is the main thing on screen, so it's big and quick to scan.
+    static let codeWidth: CGFloat = 440
+    private static let fullHeight: CGFloat = 620
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         showWindow()
@@ -44,21 +53,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let window = NSWindow(contentViewController: controller)
             window.title = "Ferry"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 320, height: 620))
-            window.contentMinSize = NSSize(width: 320, height: 320)
-            window.contentMaxSize = NSSize(width: 320, height: 2000)
+            window.setContentSize(NSSize(width: Self.width, height: Self.fullHeight))
             window.isReleasedWhenClosed = false
             window.center()
             self.window = window
+            fitWindow()
+            // Pairing code only vs. the full window: resize when that changes.
+            stateWatch = FerryModel.shared.objectWillChange
+                .receive(on: RunLoop.main)
+                .sink { [weak self] in self?.fitWindow() }
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// With only the pairing code showing, the window hugs it and can't be stretched.
+    /// The full window keeps the usual height and can be resized.
+    @MainActor
+    private func fitWindow() {
+        guard let window else { return }
+        let full = FerryModel.shared.hasConnectedPhone
+        let model = FerryModel.shared
+        let state = full ? "full" : "code-\(model.pairingLink.isEmpty)-\(model.peers.map(\.id))-\(model.isCheckingPhones)"
+        guard state != sizedFor else { return }
+        sizedFor = state
+        let height: CGFloat
+        let width = full ? Self.width : Self.codeWidth
+        if full {
+            height = Self.fullHeight
+            window.contentMinSize = NSSize(width: width, height: 320)
+            window.contentMaxSize = NSSize(width: width, height: 2000)
+        } else {
+            // Measured once per change (not live), so the window and content can't keep re-sizing each other.
+            let measure = NSHostingController(rootView: MenuView(model: FerryModel.shared, forceQROnly: true))
+            height = ceil(measure.sizeThatFits(in: NSSize(width: width, height: 2000)).height)
+            window.contentMinSize = NSSize(width: width, height: height)
+            window.contentMaxSize = NSSize(width: width, height: height)
+        }
+        // Keep the title bar where it is; grow or shrink downwards.
+        var frame = window.frame
+        let newFrame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width, height: height))
+        frame.origin.y += frame.height - newFrame.height
+        frame.size = newFrame.size
+        window.setFrame(frame, display: true, animate: window.isVisible)
     }
 }
 
 struct MenuView: View {
     @ObservedObject var model: FerryModel
+    /// Lays out the pairing-code-only state, for measuring the window.
+    var forceQROnly = false
     @State private var dropTargeted = false
+    /// Only the pairing code (and a reconnect hint) is showing.
+    private var codeOnly: Bool { forceQROnly || !model.hasConnectedPhone }
+    @State private var showPairing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -70,34 +118,45 @@ struct MenuView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if model.peers.isEmpty {
-                pairingHelp
-            } else {
+            // Until a paired phone is on this Wi-Fi, the window shows only the pairing code.
+            if model.hasConnectedPhone && !forceQROnly {
                 peerPicker
                 actions
                 dropZone
-            }
-
-            ForEach(model.transfers) { TransferRow(transfer: $0) }
-            if let busy = model.busy, model.transfers.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(busy).font(.caption)
-                }
-            }
-            if let error = model.lastError {
-                Label(error, systemImage: "exclamationmark.triangle")
+                if showPairing {
+                    pairingHelp
+                } else {
+                    Button { showPairing = true } label: {
+                        Label("Pair another phone", systemImage: "qrcode")
+                    }
+                    .buttonStyle(.link)
                     .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                }
 
-            if !model.activity.isEmpty { recent }
+                ForEach(model.transfers) { TransferRow(transfer: $0) }
+                if let busy = model.busy, model.transfers.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(busy).font(.caption)
+                    }
+                }
+                if let error = model.lastError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !model.activity.isEmpty { recent }
+            } else {
+                if let peer = model.targetPeer { reconnectHint(peer) }
+                pairingHelp
+            }
 
             Divider()
             HStack {
                 if let peer = model.targetPeer {
-                    Button("Forget \(peer.name)") { model.forget(peer) }
+                    Button("Forget \(peer.name)") { model.unpair(peer) }
                         .buttonStyle(.link)
                         .font(.caption)
                 }
@@ -108,19 +167,55 @@ struct MenuView: View {
             }
         }
         .padding(14)
-        .frame(width: 320)
+        .frame(width: codeOnly ? AppDelegate.codeWidth : 320)
         // Only the change count is checked each tick; the clipboard is read when it changes.
         .onAppear { model.refreshClipboard() }
+        // A phone just paired: put the QR code away again.
+        .onChange(of: model.peers) { showPairing = false }
         .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in model.refreshClipboard() }
     }
 
-    private var pairingHelp: some View {
+    /// A paired phone that isn't reachable: no sending, just how to get it back.
+    private func reconnectHint(_ peer: Peer) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("No phone paired yet", systemImage: "iphone.slash").font(.subheadline.weight(.semibold))
-            Text("Open Ferry on your Android phone, on the same Wi-Fi, and tap **\(model.deviceName)**. This Mac will ask you to allow it.")
+            if model.isCheckingPhones {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking for \(peer.name)…").font(.subheadline.weight(.semibold))
+                }
+            } else {
+                Label("\(peer.name) isn't reachable", systemImage: "wifi.exclamationmark")
+                    .font(.subheadline.weight(.semibold))
+                Text("Open Ferry on the phone and connect both to the same Wi-Fi. They reconnect by themselves.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.12)))
+    }
+
+    private var pairingHelp: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(model.hasConnectedPhone ? "Pair another phone" : model.peers.isEmpty ? "Pair your phone" : "Or pair again", systemImage: "qrcode.viewfinder")
+                .font(.subheadline.weight(.semibold))
+            Text("Open Ferry on your Android phone and scan this code. Both need to be on the same Wi-Fi.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            let link = model.pairingLink
+            if link.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Getting ready…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                PairingQRCode(link: link)
+                    .frame(width: codeOnly ? 340 : 200, height: codeOnly ? 340 : 200)
+                    .frame(maxWidth: .infinity)
+            }
         }
     }
 
@@ -138,7 +233,7 @@ struct MenuView: View {
             Spacer()
             if let peer = model.targetPeer {
                 let online = model.isOnline(peer)
-                Label(online ? "On this Wi-Fi" : "Not found", systemImage: online ? "checkmark.circle.fill" : "circle.dashed")
+                Label(online ? "Connected" : "Not reachable", systemImage: online ? "checkmark.circle.fill" : "circle.dashed")
                     .font(.caption)
                     .foregroundStyle(online ? .green : .secondary)
             }

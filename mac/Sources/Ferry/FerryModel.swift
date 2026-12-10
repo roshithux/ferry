@@ -101,6 +101,8 @@ final class FerryModel: ObservableObject {
     @Published var selectedPeerID: String?
     @Published private(set) var listening = false
     @Published private(set) var clipboard: ClipboardContent = .empty
+    /// One-time key in the pairing QR code; replaced once a phone uses it.
+    @Published private(set) var pairingKey = FerryModel.newPairingKey()
     private var clipboardChangeCount = -1
 
     let deviceID: String
@@ -130,6 +132,7 @@ final class FerryModel: ObservableObject {
         started = true
         startListener(port: Self.preferredPort)
         startBrowser()
+        watchPhones()
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
@@ -141,12 +144,125 @@ final class FerryModel: ObservableObject {
         peers.first { $0.id == selectedPeerID } ?? peers.first
     }
 
+    /// What the pairing QR code says. Empty until the listener has a port.
+    var pairingLink: String {
+        port == 0 ? "" : PairingLink.make(id: deviceID, name: deviceName, port: port, key: pairingKey)
+    }
+
+    /// Checks the key a phone read from the QR code. Each key pairs one phone, then a new one is shown.
+    func usePairingKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key == pairingKey else { return false }
+        pairingKey = Self.newPairingKey()
+        return true
+    }
+
+    private static func newPairingKey() -> String {
+        (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+    }
+
+    /// Whether the phone answered a check (or reached this Mac) just now. Only then can things be sent.
     func isOnline(_ peer: Peer) -> Bool {
-        onlineEndpoints[peer.id] != nil
+        reachable.contains(peer.id)
+    }
+
+    /// Whether any paired phone is reachable now. Until one is, the window shows only the pairing code.
+    var hasConnectedPhone: Bool {
+        peers.contains(where: isOnline)
+    }
+
+    /// A paired phone hasn't been checked yet since Ferry started or it paired.
+    var isCheckingPhones: Bool {
+        peers.contains { !checked.contains($0.id) }
+    }
+
+    /// Phones that answered the last check or just reached this Mac with their token.
+    /// Seeing a phone announced on the Wi-Fi isn't enough: that can be stale, or the phone may have unpaired.
+    @Published private(set) var reachable: Set<String> = []
+    /// Phones checked at least once, so "Looking for…" can turn into "isn't reachable".
+    @Published private(set) var checked: Set<String> = []
+    private var missedChecks: [String: Int] = [:]
+    private var checkRequested = false
+
+    private func heardFrom(_ id: String) {
+        missedChecks[id] = 0
+        markReachable(id, true)
+    }
+
+    private func markReachable(_ id: String, _ isReachable: Bool) {
+        if !checked.contains(id) { checked.insert(id) }
+        if isReachable, !reachable.contains(id) {
+            reachable.insert(id)
+            // An error from before it went away is no longer true.
+            lastError = nil
+        } else if !isReachable, reachable.contains(id) {
+            reachable.remove(id)
+        }
+    }
+
+    /// Checks again soon, e.g. when the phone shows up or leaves on Bonjour.
+    func checkPhonesSoon() {
+        checkRequested = true
+    }
+
+    /// Checks every paired phone every few seconds: it has to answer and still know this Mac.
+    private func watchPhones() {
+        Task { @MainActor [weak self] in
+            while let self {
+                await withTaskGroup(of: Void.self) { group in
+                    for peer in self.peers {
+                        group.addTask { await self.check(peer) }
+                    }
+                }
+                let wait = self.peers.allSatisfy(self.isOnline) ? 8 : 4
+                for _ in 0..<(wait * 4) {
+                    if self.checkRequested { break }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                self.checkRequested = false
+            }
+        }
+    }
+
+    private func check(_ peer: Peer) async {
+        let result = await Outbox.ping(endpoints: endpoints(for: peer), peer: peer, myID: deviceID, myPort: port)
+        // It may have been forgotten or re-paired while the check ran.
+        guard peers.contains(where: { $0.id == peer.id && $0.token == peer.token }) else { return }
+        switch result {
+        case .ok:
+            heardFrom(peer.id)
+        case .unpaired:
+            phoneDroppedPairing(peer)
+        case .unreachable:
+            // One missed answer can be a busy network; two in a row means it's gone.
+            let missed = (missedChecks[peer.id] ?? 0) + 1
+            missedChecks[peer.id] = missed
+            if missed >= 2 || !reachable.contains(peer.id) { markReachable(peer.id, false) }
+        }
+    }
+
+    /// The phone no longer has this pairing (it unpaired while away, or paired elsewhere), so drop it here too.
+    private func phoneDroppedPairing(_ peer: Peer) {
+        forget(peer)
+        lastError = nil
+        record(Activity(incoming: true, title: "\(peer.name) is no longer paired", detail: "Scan the code to pair again", fileURL: nil))
+    }
+
+    /// Forget clicked on this Mac: drop the pairing here and tell the phone, so it stops showing the
+    /// Mac as connected and opens its scanner. If the phone can't be reached now, its own check
+    /// finds out the next time it reaches this Mac.
+    func unpair(_ peer: Peer) {
+        let targets = endpoints(for: peer)
+        forget(peer)
+        Task { [deviceID, port] in
+            await Outbox.unpair(endpoints: targets, peer: peer, myID: deviceID, myPort: port)
+        }
     }
 
     func forget(_ peer: Peer) {
         peers.removeAll { $0.id == peer.id }
+        reachable.remove(peer.id)
+        checked.remove(peer.id)
+        missedChecks[peer.id] = nil
         if selectedPeerID == peer.id { selectedPeerID = peers.first?.id }
         savePeers()
     }
@@ -158,11 +274,17 @@ final class FerryModel: ObservableObject {
     }
 
     private func endpoint(for peer: Peer) -> NWEndpoint? {
-        if let found = onlineEndpoints[peer.id] { return found }
+        endpoints(for: peer).first
+    }
+
+    /// Where to reach the phone: its Bonjour address first, then the last address it used.
+    private func endpoints(for peer: Peer) -> [NWEndpoint] {
+        var list: [NWEndpoint] = []
+        if let found = onlineEndpoints[peer.id] { list.append(found) }
         if let host = peer.host, let port = peer.port, let nwPort = NWEndpoint.Port(rawValue: port) {
-            return .hostPort(host: NWEndpoint.Host(host), port: nwPort)
+            list.append(.hostPort(host: NWEndpoint.Host(host), port: nwPort))
         }
-        return nil
+        return list
     }
 
     // MARK: - Listening
@@ -222,6 +344,7 @@ final class FerryModel: ObservableObject {
                     guard case .bonjour(let txt) = result.metadata, let id = txt["id"], id != self.deviceID else { continue }
                     found[id] = result.endpoint
                 }
+                if found != self.onlineEndpoints { self.checkPhonesSoon() }
                 self.onlineEndpoints = found
             }
         }
@@ -248,6 +371,7 @@ final class FerryModel: ObservableObject {
         peers.insert(peer, at: 0)
         selectedPeerID = id
         savePeers()
+        heardFrom(id)
         record(Activity(incoming: true, title: "Paired with \(name)", detail: "", fileURL: nil))
         return peer
     }
@@ -259,6 +383,7 @@ final class FerryModel: ObservableObject {
         if let host { peers[index].host = host }
         if let port = (header["port"] as? NSNumber)?.uint16Value, port > 0 { peers[index].port = port }
         savePeers()
+        heardFrom(id)
         return peers[index]
     }
 
@@ -377,9 +502,29 @@ final class FerryModel: ObservableObject {
 
     // MARK: - Share extension relay
 
+    /// What the Share extension shows before sending: which phone, or why nothing can be sent now.
+    func shareStatus() -> [String: Any] {
+        guard let peer = targetPeer else {
+            return ["ok": false, "error": "No phone is paired yet. Open Ferry on the Mac and scan its code with your phone."]
+        }
+        guard isOnline(peer) else {
+            return ["ok": false, "error": "\(peer.name) isn't connected. Open Ferry on the phone and connect both to the same Wi-Fi, then share again."]
+        }
+        return ["ok": true, "phone": peer.name]
+    }
+
+    /// The phone the Share extension can send to now, or why it can't.
+    private func shareTarget() throws -> (Peer, NWEndpoint) {
+        let status = shareStatus()
+        guard status["ok"] as? Bool == true, let (peer, endpoint) = target() else {
+            throw WireError.refused(status["error"] as? String ?? lastError ?? "Pair a phone first.")
+        }
+        return (peer, endpoint)
+    }
+
     /// Forwards a file handed over by the Share extension; finishes once the phone has it. Returns the phone's name.
     func relayFile(_ url: URL, name: String) async throws -> String {
-        guard let (peer, endpoint) = target() else { throw WireError.refused(lastError ?? "Pair a phone first.") }
+        let (peer, endpoint) = try shareTarget()
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 }.map(Int64.init) ?? 0
         busy = "Sending \(name)…"
         let meter = beginTransfer(name, incoming: false, peer: peer, total: size)
@@ -398,7 +543,7 @@ final class FerryModel: ObservableObject {
 
     /// Forwards text or a link from the Share extension to the phone's clipboard.
     func relayText(_ text: String) async throws -> String {
-        guard let (peer, endpoint) = target() else { throw WireError.refused(lastError ?? "Pair a phone first.") }
+        let (peer, endpoint) = try shareTarget()
         let data = Data(text.utf8)
         busy = "Sending text…"
         defer { busy = nil }
@@ -437,8 +582,11 @@ final class FerryModel: ObservableObject {
             do {
                 try await work(transfer)
                 done()
+            } catch WireError.unpaired {
+                if let peer = targetPeer { phoneDroppedPairing(peer) }
             } catch {
                 lastError = "Couldn't send: \(error.localizedDescription)"
+                checkPhonesSoon()
             }
             if let transfer { endTransfer(transfer) }
             busy = nil

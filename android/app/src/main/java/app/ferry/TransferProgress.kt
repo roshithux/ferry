@@ -61,18 +61,31 @@ fun TransferRow(transfer: Transfer, modifier: Modifier = Modifier) {
             Icon(
                 if (transfer.incoming) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp,
                 contentDescription = null,
+                tint = FerryColors.secondaryLabel,
                 modifier = Modifier.size(18.dp),
             )
             Text(
                 transfer.name,
-                style = MaterialTheme.typography.bodyMedium,
+                style = FerryType.subheadline,
+                color = FerryColors.label,
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text("$percent%", style = MaterialTheme.typography.bodySmall)
+            Text("$percent%", style = FerryType.footnote, color = FerryColors.secondaryLabel)
         }
-        LinearProgressIndicator(progress = { transfer.fraction }, modifier = Modifier.fillMaxWidth())
-        Text(transfer.describe(context), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        LinearProgressIndicator(
+            progress = { transfer.fraction },
+            color = FerryColors.accent,
+            trackColor = FerryColors.secondaryButton,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            transfer.describe(context),
+            style = FerryType.footnote,
+            color = FerryColors.secondaryLabel,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

@@ -33,6 +33,12 @@ object Store {
             prefs.edit().putString("deviceId", it).apply()
         }
 
+    var theme: ThemeChoice
+        get() = runCatching { ThemeChoice.valueOf(prefs.getString("theme", null) ?: "") }.getOrDefault(ThemeChoice.System)
+        set(value) {
+            prefs.edit().putString("theme", value.name).apply()
+        }
+
     var mac: PairedMac?
         get() = prefs.getString("mac", null)?.let(PairedMac::fromJson)
         set(value) {
@@ -70,3 +76,6 @@ object Store {
 
     private const val MAX_SAVED_TEXT = 20_000
 }
+
+/** Appearance, picked in the menu. System follows the phone's dark mode setting. */
+enum class ThemeChoice(val label: String) { System("System"), Light("Light"), Dark("Dark") }

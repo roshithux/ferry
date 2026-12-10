@@ -100,7 +100,7 @@ class ShareActivity : ComponentActivity() {
         val sending by Ferry.transfers.collectAsStateWithLifecycle()
         val transfer = sending.firstOrNull { !it.incoming }
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = FerryShapes.dialog, tonalElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         when (outcome) {
